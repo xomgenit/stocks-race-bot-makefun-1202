@@ -22,6 +22,9 @@
 //   - Near the end of the window, if fewer than 20 orders have filled (the
 //     guardrail minimum), small $30 round trips on an unheld asset top the
 //     count up. They cost ~$0.10 each and never touch a core position.
+//   - A circuit breaker halts new core buys after a 10% fall from peak
+//     equity, so a crashing day cannot compound losses toward the 25%
+//     drawdown guardrail.
 //
 // Deterministic: orders depend only on bar closes and the account, never on
 // the clock or randomness. All money math is bigint quote units; returns are
@@ -43,6 +46,12 @@ const SELL_SLIPPAGE_BPS = 10_000;
 const FILLER_START_SEQ = 1300;
 const FILLER_NOTIONAL = 30_000_000n; // $30 in quote units (6 decimals)
 const MIN_TRADES = 20;
+// Circuit breaker: after a 10% fall from peak equity, stop opening new core
+// positions (exits and the filler still run). On a calm window this never
+// triggers; on a crashing race day it caps the bleed well inside the 25%
+// drawdown guardrail instead of repeatedly buying a falling market.
+const HALT_NUM = 90n;
+const HALT_DEN = 100n;
 
 interface PendingBuy { left: number; per: bigint }
 interface PendingSell { left: number }
@@ -55,6 +64,7 @@ let filledCount = 0;
 let fillerSym: string | null = null;
 let fillerQty = 0n;
 let fillerSeq = 0;
+let peakEquity = 0n;
 
 function trailingReturn(sym: string, k: number): number | null {
   const xs = closes.get(sym);
@@ -99,6 +109,8 @@ await runBars({
     for (const sym of [...peaks.keys()]) {
       if (!state.positions.has(sym)) peaks.delete(sym);
     }
+    if (state.equity > peakEquity) peakEquity = state.equity;
+    const halted = peakEquity > 0n && state.equity * HALT_DEN < peakEquity * HALT_NUM;
     if (state.warmingUp) return [];
 
     const orders: OrderInput[] = [];
@@ -191,6 +203,7 @@ await runBars({
     }
     if (orders.length > 0) return orders;
 
+    if (halted) return orders;
     const full = (state.equity * WEIGHT_NUM) / WEIGHT_DEN;
     const per = full / BigInt(TRANCHES);
     for (const { sym } of scored) {
